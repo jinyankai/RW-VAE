@@ -41,7 +41,7 @@ def _load(path: Path):
 
 S = {name: _load(REPO / "scripts" / f"{name}.py") for name in
      ("01_prepare_manifest", "07_evaluate", "v3_train_tokenizer", "v3_cache_posterior", "v3_train_dit",
-      "v3_evaluate", "v3_analysis", "v3_finetune_decoder")}
+      "v3_evaluate", "v3_analysis", "v3_finetune_decoder", "v3_latent_spectrum")}
 _common = importlib.import_module("_common")
 
 
@@ -136,7 +136,7 @@ def test_v3_pipeline_end_to_end(world):
         assert S[name].main(argv) == 0, f"{name} {sub or ''} {extra}"
 
     run("01_prepare_manifest")
-    for arm in ("T-c", "T-a"):
+    for arm in ("T-c", "T-a", "T-vfr", "T-vfb"):
         run("v3_train_tokenizer", "--arm", arm)
         assert (exp / "tok" / arm / "tokenizer.pt").is_file()
     run("v3_train_tokenizer", "--arm", "L-c", "--set", "kl.target=5.0")
@@ -151,6 +151,9 @@ def test_v3_pipeline_end_to_end(world):
     mu = datasets.LatentCache(tmp / "cache" / "T-c" / "mu" / "train_fit")
     lv = datasets.LatentCache(tmp / "cache" / "T-c" / "logvar" / "train_fit")
     assert mu.has_flip and mu.latent_shape == (8, 8, 8) and len(mu) == len(lv)
+    run("v3_latent_spectrum", "--arm", "T-c")
+    sp = json.loads((exp / "spectrum" / "T-c" / "spectrum.json").read_text())
+    assert {"proxy_mse", "lag1", "hi_freq_power", "noise_floor", "channel_pr"} <= set(sp) and sp["n_images"] == 4
 
     run("v3_train_dit", "--arm", "T-c")
     run("v3_train_dit", "--arm", "T-c", "--repa")
@@ -261,3 +264,11 @@ def test_gan_pieces():
     w = torch.ones(3, requires_grad=True)
     rec, g = (w * 2.0).sum(), (w * 4.0).sum()          # gradient norms 2*sqrt(3) and 4*sqrt(3)
     assert abs(float(gan.adaptive_gan_weight(rec, g, w, 0.5)) - 0.25) < 1e-3
+
+
+def test_vf_arm_presets():
+    _v3 = importlib.import_module("_v3")
+    cfg = runtime.load_config(CONFIGS)
+    v = {arm: _v3.apply_arm(cfg, arm)["v3"] for arm in ("T-vfr", "T-vfb")}
+    assert (v["T-vfr"]["readout"], v["T-vfr"]["fusion"], v["T-vfr"]["vf"]) == ("split", "adaptive", True)
+    assert (v["T-vfb"]["readout"], v["T-vfb"]["fusion"], v["T-vfb"]["vf"]) == ("off", "fixed", True)

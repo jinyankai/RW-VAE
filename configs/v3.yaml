@@ -136,6 +136,8 @@ v3_arms:                                 # §3.1; every arm is merged over v3 / 
   T-e: {v3: {readout: "off"}}
   T-f: {v3: {readout: shared}}
   T-vf: {v3: {readout: "off", vf: true}}   # v3.2: VA-VAE VF loss on z in place of the readouts
+  T-vfr: {v3: {vf: true}}                  # v3.3: T-vf + the noise-level readouts (readout: split)
+  T-vfb: {v3: {fusion: fixed, readout: "off", vf: true}}   # v3.3: T-vf with the gate fixed at alpha = 0.5
   L-a: {v3: {fusion: dino_only}, kl: {mode: lock}}
   L-c: {kl: {mode: lock}}
   VA-VAE: {baseline_init: true}          # the init tokenizer itself through the same cache / DiT / eval protocol
