@@ -28,6 +28,7 @@ from rwvae.evaluation import (
     frechet_distance,
     linear_probe,
     load_fid_stats,
+    merge_fid_stats,
     paired_bootstrap_diff,
     pooled_features,
     psnr_per_image,
@@ -719,3 +720,17 @@ def test_real_lpips_meter(monkeypatch):
     assert same.values().shape == (6,) and np.abs(same.values()).max() < 1e-6
     assert np.all(mild.values() > 0) and np.all(strong.values() > mild.values())
     assert np.allclose(split.values(), mild.values(), rtol=1e-4, atol=1e-6)    # independent of batching
+
+
+def test_merge_fid_stats_equals_the_statistics_of_the_union():
+    feats = np.random.default_rng(3).normal(size=(57, 5)) * np.arange(1, 6) + 2.0
+    cuts = [0, 10, 31, 57]                              # unequal shards
+    parts = [(f.mean(0), np.cov(f, rowvar=False), len(f)) for f in (feats[a:b] for a, b in zip(cuts, cuts[1:]))]
+    mu, sigma, n = merge_fid_stats(parts)
+    assert n == 57
+    np.testing.assert_allclose(mu, feats.mean(0), rtol=1e-12)
+    np.testing.assert_allclose(sigma, np.cov(feats, rowvar=False), rtol=1e-10)
+    mu1, s1, n1 = merge_fid_stats(parts[:1])
+    assert n1 == 10 and np.allclose(mu1, parts[0][0]) and np.allclose(s1, parts[0][1])
+    with pytest.raises(ValueError, match="one shape"):
+        merge_fid_stats([parts[0], (np.zeros(4), np.eye(4), 3)])

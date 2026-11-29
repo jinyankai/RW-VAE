@@ -41,7 +41,7 @@ def _load(path: Path):
 
 S = {name: _load(REPO / "scripts" / f"{name}.py") for name in
      ("01_prepare_manifest", "07_evaluate", "v3_train_tokenizer", "v3_cache_posterior", "v3_train_dit",
-      "v3_evaluate", "v3_analysis", "v3_finetune_decoder", "v3_latent_spectrum")}
+      "v3_evaluate", "v3_analysis", "v3_finetune_decoder", "v3_latent_spectrum", "v3_import_official_dit")}
 _common = importlib.import_module("_common")
 
 
@@ -213,6 +213,36 @@ def test_v3_pipeline_end_to_end(world):
     run("v3_analysis", "--arm", "VA-VAE")
     assert "alpha_mean" not in json.loads((exp / "analysis" / "VA-VAE" / "maps.json").read_text())
 
+    # an "official" checkpoint (DDP-prefixed EMA + optimiser) and latent stats -> a DiT run of the VA-VAE arm
+    ema = torch.load(exp / "dit" / "VA-VAE" / "checkpoints" / "0000002.pt", weights_only=True)["ema"]
+    torch.save({"model": {f"module.{k}": v for k, v in ema.items()}, "ema": {f"module.{k}": v for k, v in ema.items()},
+                "opt": {}}, tmp / "official.pt")
+    torch.save({"mean": torch.randn(1, 8, 1, 1), "std": torch.rand(1, 8, 1, 1) + 0.5}, tmp / "latents_stats.pt")
+    off = exp / "dit" / "official"
+    run("v3_import_official_dit", "--ckpt", str(tmp / "official.pt"), "--stats", str(tmp / "latents_stats.pt"),
+        "--step", "80000", "--out", str(off))
+    assert torch.load(off / "checkpoints" / "0080000.pt", weights_only=True)["ema"].keys() == ema.keys()
+    run("v3_evaluate", "--arm", "VA-VAE", "--dit-run", str(off), "--cfg-scale", "2", "--cfg-channels", "3",
+        sub="generate")
+    assert json.loads((exp / "gen" / "official" / "step80000_n6_cfg2_int0.11_ch3" / "gen.json").read_text())[
+        "cfg_channels"] == 3
+
+    # FID-N in shards: the merged statistics equal those of the one-process run
+    run("v3_evaluate", "--arm", "VA-VAE", "--dit-run", str(off), sub="generate")
+    for i in range(2):
+        run("v3_evaluate", "--arm", "VA-VAE", "--dit-run", str(off), "--shard", f"{i}/2", sub="generate")
+    g = exp / "gen" / "official"
+    shards = [str(g / f"step80000_n6_nocfg_shard{i}of2") for i in range(2)]
+    val_ref = str(exp / "fid_ref" / "val.npz")
+    with pytest.raises(ValueError, match="every shard"):
+        S["v3_evaluate"].main(["merge", shards[0], "--ref-stats", val_ref, "--out", str(g / "bad")])
+    assert S["v3_evaluate"].main(["merge", *shards, "--ref-stats", val_ref, "--out", str(g / "merged")]) == 0
+    from rwvae import evaluation
+    mu_m, s_m, n_m, _ = evaluation.load_fid_stats(g / "merged" / "gen_fid_stats.npz")
+    mu_1, s_1, n_1, _ = evaluation.load_fid_stats(g / "step80000_n6_nocfg" / "gen_fid_stats.npz")
+    assert n_m == n_1 == 6 and np.allclose(mu_m, mu_1, atol=1e-5) and np.allclose(s_m, s_1, atol=1e-5)
+    assert set(json.loads((g / "merged" / "gen.json").read_text())["gfid_per_shard"]) == {"0/2", "1/2"}
+
     run("v3_analysis", "--arm", "T-c")
     maps = json.loads((exp / "analysis" / "T-c" / "maps.json").read_text())
     probe = json.loads((exp / "analysis" / "T-c" / "probe.json").read_text())
@@ -237,6 +267,9 @@ def test_all_channel_cfg_scale_one_is_the_plain_model():
     cond2, unc2 = model(x, t2, y), model(x, t2, torch.full_like(y, 3))
     assert torch.allclose(out[0], cond2[0], atol=1e-5)
     assert torch.allclose(out[1], unc2[1] + 3.0 * (cond2[1] - unc2[1]), atol=1e-5)
+    # LightningDiT forward_with_cfg: only the first 3 channels guided, the rest conditional
+    part = S["v3_evaluate"].AllChannelCFG(model, 3.0, 3, channels=3)(x, t, y)
+    assert torch.allclose(part[:, :3], guided[:, :3], atol=1e-5) and torch.allclose(part[:, 3:], plain[:, 3:], atol=1e-5)
 
 
 def test_dino_forward_layers_last_block_equals_forward():

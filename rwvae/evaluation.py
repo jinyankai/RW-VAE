@@ -189,6 +189,18 @@ class FIDStatistics:
         return mom.mean, mom.cov(ddof=1), int(mom.n)
 
 
+def merge_fid_stats(parts) -> tuple[np.ndarray, np.ndarray, int]:
+    """(mu, sigma (ddof = 1), n) of the union of disjoint sample sets, exactly, from each set's (mu, sigma, n):
+    the pooled mean and the within- plus between-set scatter over n - 1. FID-50K can so be sampled in shards."""
+    parts = [(_f64(m, "mu", 1), _f64(s, "sigma", 2), _check_int(n, "n", 2)) for m, s, n in parts]
+    if not parts or len({(m.shape, s.shape) for m, s, _ in parts}) != 1:
+        raise ValueError(f"need >= 1 part, all of one shape; got {[(m.shape, s.shape) for m, s, _ in parts]}")
+    N = sum(n for _, _, n in parts)
+    mu = sum(n * m for m, _, n in parts) / N
+    scatter = sum((n - 1) * s + n * np.outer(m - mu, m - mu) for m, s, n in parts)
+    return mu, scatter / (N - 1), N
+
+
 def frechet_distance(mu1, s1, mu2, s2, eps: float = 1e-6, *, return_info: bool = False):
     """Frechet distance between N(mu1, s1) and N(mu2, s2) (float64):
 

@@ -12,6 +12,12 @@ generate  EMA weights of a v3 DiT run; class-balanced labels and per-index initi
           must pick the class itself. CFG and --uncond need dit.class_dropout_prob > 0.
 cfg-sweep gFID at each --scales value against the train_dev reference (tuning set, never val) -> sweep.json with
           best_scale; report that scale once on val with `generate --cfg-scale <best_scale>`.
+          --cfg-channels K guides only the first K channels (LightningDiT's forward_with_cfg uses K = 3): for
+          reproducing official numbers only.
+          generate --shard I/K samples only rows [I*N/K, (I+1)*N/K) of the N-sample protocol (same labels and x0
+          per index), so FID-50K runs on K GPUs; each shard's gen.json is then an FID-(N/K) on its own noise.
+merge     exact pooled statistics of the shards of one setting (all K present) -> gen.json with gFID against
+          every --ref-stats, + gen_fid_stats.npz. Takes no config.
 
 Examples
   python scripts/v3_evaluate.py recon <configs...> --arm T-c
@@ -64,16 +70,25 @@ def build_parser() -> argparse.ArgumentParser:
         g.add_argument("--cfg-interval-start", type=float, default=None,
                        help="no guidance for t below this (t = 0 is noise); default sample.cfg_interval_start")
         g.add_argument("--ref-stats", default=None, help="reference FID statistics npz")
+        g.add_argument("--cfg-channels", type=int, default=None,
+                       help="guide only the first K channels (LightningDiT forward_with_cfg: 3); default all")
     gen = sub.choices["generate"]
     gen.add_argument("--cfg-scale", type=float, default=1.0)
     gen.add_argument("--uncond", action="store_true", help="sample every image with the null class (T3 diagnostic)")
+    gen.add_argument("--shard", default=None, metavar="I/K", help="sample only shard I of K of the N rows")
     sub.choices["cfg-sweep"].add_argument("--scales", type=float, nargs="+", default=[1.25, 1.5, 2.0, 3.0],
                                           help="CFG scales to evaluate against the train_dev reference")
+    mrg = sub.add_parser("merge")
+    mrg.add_argument("inputs", nargs="+", help="shard run directories (or their gen_fid_stats.npz)")
+    mrg.add_argument("--ref-stats", nargs="+", required=True, help="reference statistics npz, one gFID each")
+    mrg.add_argument("--out", required=True, help="output directory")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "merge":
+        return cmd_merge(args)
     cfg = _v3.apply_arm(_common.load_cfg(args), args.arm)
     return {"recon": cmd_recon, "generate": cmd_generate, "cfg-sweep": cmd_cfg_sweep}[args.command](args, cfg)
 
@@ -97,10 +112,12 @@ class AllChannelCFG(nn.Module):
     t < interval_start get the conditional prediction unguided (the noisiest steps), the others
     uncond + scale * (cond - uncond)."""
 
-    def __init__(self, model: nn.Module, scale: float, null_class: int, interval_start: float = 0.0):
+    def __init__(self, model: nn.Module, scale: float, null_class: int, interval_start: float = 0.0,
+                 channels: int | None = None):
         super().__init__()
         self.model, self.scale, self.null_class = model, float(scale), int(null_class)
         self.interval_start = float(interval_start)
+        self.channels = None if channels is None else int(channels)
 
     def forward(self, x, t, y):
         if self.scale == 1.0:
@@ -108,6 +125,8 @@ class AllChannelCFG(nn.Module):
         out = self.model(torch.cat([x, x]), torch.cat([t, t]), torch.cat([y, torch.full_like(y, self.null_class)]))
         cond, uncond = out.chunk(2)
         guided = uncond + self.scale * (cond - uncond)
+        if self.channels is not None:        # LightningDiT forward_with_cfg: the other channels stay conditional
+            guided = torch.cat([guided[:, :self.channels], cond[:, self.channels:]], 1)
         on = (t >= self.interval_start).view(-1, *([1] * (x.dim() - 1)))
         return torch.where(on, guided, cond)
 
@@ -211,21 +230,24 @@ class _Generator:
                                                          cfg["sample"])
         self.inception = integration.load_inception(device)
 
-    def run(self, N: int, scale: float, interval_start: float, uncond: bool, log=None):
+    def run(self, N: int, scale: float, interval_start: float, uncond: bool, log=None, channels: int | None = None,
+            rows: range | None = None):
+        """rows: the sample indices to draw (default all N); labels and x0 are those of the N-sample protocol."""
         s = self.cfg["sample"]
         if (scale != 1.0 or uncond) and not self.has_null:
             raise ValueError(f"{self.dit_run} was trained with dit.class_dropout_prob = 0: it has no null class, so "
                              "neither CFG nor unconditional sampling is defined")
         if uncond and scale != 1.0:
             raise ValueError("unconditional sampling takes no CFG scale")
-        net = AllChannelCFG(self.model, scale, self.num_classes, interval_start).eval()
+        net = AllChannelCFG(self.model, scale, self.num_classes, interval_start, channels).eval()
         labels = generation.class_balanced_labels(N, self.num_classes, int(s["label_seed"]))
         if uncond:
             labels = torch.full_like(labels, self.num_classes)
         fid = evaluation.FIDStatistics(self.inception, self.device, batch_size=int(self.cfg["fid"]["inception_batch"]))
         norm, batch, keep, t0 = self.info["normalisation"], int(s["batch_size"]), [], time.perf_counter()
-        for start in range(0, N, batch):
-            idx = list(range(start, min(start + batch, N)))
+        rows = range(N) if rows is None else rows
+        for start in range(0, len(rows), batch):
+            idx = list(rows[start:start + batch])
             z = generation.sample_latents(net, self.sample_fn, labels[idx], idx, base_seed=int(s["noise_seed"]),
                                           batch_size=batch, device=self.device,
                                           latent_shape=self.info["data"]["latent_shape"],
@@ -237,7 +259,7 @@ class _Generator:
             if len(keep) * batch < 64:
                 keep.append(u8.cpu())
             if log is not None:
-                log(samples=idx[-1] + 1, seconds=time.perf_counter() - t0)
+                log(samples=start + len(idx), seconds=time.perf_counter() - t0)
         mu, sigma, n = fid.compute()
         return mu, sigma, n, torch.cat(keep)[:64], time.perf_counter() - t0
 
@@ -277,13 +299,27 @@ def _dit_step(args, cfg) -> tuple[Path, int]:
     return dit_run, int(_CKPT.fullmatch(_pick(dit_run, args.ckpt).name).group(1))
 
 
+def _shard(spec: str | None, N: int) -> tuple[list[int] | None, range | None, str]:
+    """--shard 'I/K' -> ([I, K], rows [I*N//K, (I+1)*N//K), '_shardIofK'); None -> (None, None, '')."""
+    if spec is None:
+        return None, None, ""
+    m = re.fullmatch(r"(\d+)/(\d+)", spec)
+    if not m or not 0 <= int(m.group(1)) < int(m.group(2)) <= N:
+        raise ValueError(f"--shard must be I/K with 0 <= I < K <= N = {N}, got {spec!r}")
+    i, k = int(m.group(1)), int(m.group(2))
+    return [i, k], range(i * N // k, (i + 1) * N // k), f"_shard{i}of{k}"
+
+
 def cmd_generate(args, cfg: dict) -> int:
     N = int(args.num_samples or cfg["sample"]["num_samples_screen"])
     start = _interval(args, cfg)
     tag = "uncond" if args.uncond else (f"cfg{args.cfg_scale:g}_int{start:g}" if args.cfg_scale != 1.0 else "nocfg")
+    if args.cfg_channels is not None and args.cfg_scale != 1.0:
+        tag += f"_ch{args.cfg_channels}"
+    shard, rows, shard_tag = _shard(args.shard, N)
     dit_run, step = _dit_step(args, cfg)
     out_dir = Path(args.out) if args.out else _common.stage_dir(cfg, "gen", dit_run.name,
-                                                               f"step{step}_n{N}_{tag}{_tok_tag(args)}")
+                                                               f"step{step}_n{N}_{tag}{_tok_tag(args)}{shard_tag}")
     refs = _refs(cfg, args.ref_stats)                 # before open_run: a missing reference leaves no run dir
     run = _common.open_run(__file__, cfg, out_dir, args)
     try:
@@ -291,14 +327,18 @@ def cmd_generate(args, cfg: dict) -> int:
         _common.set_tf32(False)
         gen = _Generator(cfg, args, device)
         mu, sigma, n, grid, seconds = gen.run(N, args.cfg_scale, start, args.uncond,
-                                              log=lambda **kw: run.log_metrics(None, **kw))
+                                              log=lambda **kw: run.log_metrics(None, **kw),
+                                              channels=args.cfg_channels, rows=rows)
         evaluation.save_fid_stats(out_dir / "gen_fid_stats.npz", mu, sigma, n,
                                   {"kind": "generated", "arm": args.arm, "dit_run": str(dit_run), "step": step,
-                                   "cfg_scale": args.cfg_scale, "cfg_interval_start": start, "uncond": args.uncond})
+                                   "cfg_scale": args.cfg_scale, "cfg_interval_start": start, "uncond": args.uncond,
+                                   "cfg_channels": args.cfg_channels, "num_samples": N, "shard": shard,
+                                   "tokenizer": args.tokenizer, "weights": args.weights})
         gfid = _gfid(mu, sigma, refs)
         _save_grid(grid, out_dir / "samples.png")
         res = {"arm": args.arm, "dit_run": dit_run, "step": step, "n": n, "cfg_scale": args.cfg_scale,
-               "cfg_interval_start": start, "uncond": args.uncond, "gfid": gfid, "seconds": seconds}
+               "cfg_interval_start": start, "uncond": args.uncond, "cfg_channels": args.cfg_channels,
+               "shard": shard, "gfid": gfid, "seconds": seconds}
         run.save_json("gen.json", res)
         run.logger.info("gFID %s step %d n=%d %s: %s", dit_run.name, step, n, tag, gfid)
         run.finish("ok", gfid=gfid, n=n, step=step, cfg_scale=args.cfg_scale, uncond=args.uncond)
@@ -326,7 +366,7 @@ def cmd_cfg_sweep(args, cfg: dict) -> int:
         gen = _Generator(cfg, args, device)
         rows = []
         for scale in args.scales:
-            mu, sigma, n, grid, seconds = gen.run(N, float(scale), start, False)
+            mu, sigma, n, grid, seconds = gen.run(N, float(scale), start, False, channels=args.cfg_channels)
             g = _gfid(mu, sigma, refs)[label]
             rows.append({"cfg_scale": float(scale), "gfid": g, "n": n, "seconds": seconds})
             _save_grid(grid, out_dir / f"samples_cfg{float(scale):g}.png")
@@ -334,11 +374,50 @@ def cmd_cfg_sweep(args, cfg: dict) -> int:
             run.logger.info("cfg %.3g (interval start %.3g): gFID vs %s = %.4f", float(scale), start, label, g)
         best = min(rows, key=lambda r: r["gfid"])
         run.save_json("sweep.json", {"arm": args.arm, "dit_run": dit_run, "step": step, "reference": refs,
-                                     "cfg_interval_start": start, "rows": rows, "best_scale": best["cfg_scale"]})
+                                     "cfg_interval_start": start, "cfg_channels": args.cfg_channels, "rows": rows,
+                                     "best_scale": best["cfg_scale"]})
         run.finish("ok", best_scale=best["cfg_scale"], best_gfid=best["gfid"], reference=label)
     except BaseException as err:
         run.finish("failed", error=repr(err))
         raise
+    return 0
+
+
+_SETTING = ("arm", "dit_run", "step", "cfg_scale", "cfg_interval_start", "uncond", "cfg_channels", "num_samples",
+            "tokenizer", "weights")
+
+
+def cmd_merge(args) -> int:
+    """Pool the shards of ONE setting (same DiT checkpoint, guidance, tokenizer, N; shard indices 0..K-1 each
+    once) into exact FID-N statistics; gFID against every --ref-stats, keyed by the file stem."""
+    parts, metas = [], []
+    for p in map(Path, args.inputs):
+        mu, sigma, n, meta = evaluation.load_fid_stats(p / "gen_fid_stats.npz" if p.is_dir() else p)
+        parts.append((mu, sigma, n))
+        metas.append(meta)
+    settings = {json.dumps({k: m.get(k) for k in _SETTING}, sort_keys=True) for m in metas}
+    if len(settings) != 1:
+        raise ValueError(f"inputs mix settings: {sorted(settings)}")
+    shards = [m.get("shard") for m in metas]
+    K = shards[0][1] if shards[0] else None
+    if K is None or sorted(s[0] for s in shards if s) != list(range(K)) or any(s is None or s[1] != K for s in shards):
+        raise ValueError(f"need every shard 0..K-1 of one K exactly once, got {shards}")
+    mu, sigma, n = evaluation.merge_fid_stats(parts)
+    if n != metas[0]["num_samples"]:
+        raise ValueError(f"merged n = {n} but the protocol has num_samples = {metas[0]['num_samples']}")
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    setting = json.loads(settings.pop())
+    evaluation.save_fid_stats(out / "gen_fid_stats.npz", mu, sigma, n,
+                              {**metas[0], "shard": None, "merged_from": [str(p) for p in args.inputs]})
+    gfid = {Path(r).stem: evaluation.frechet_distance(mu, sigma, *evaluation.load_fid_stats(r)[:2])
+            for r in args.ref_stats}
+    per_shard = {f"{s[0]}/{s[1]}": {Path(r).stem: evaluation.frechet_distance(m, sg, *evaluation.load_fid_stats(r)[:2])
+                                    for r in args.ref_stats} for s, (m, sg, _) in zip(shards, parts)}
+    res = {**setting, "n": n, "gfid": gfid, "gfid_per_shard": per_shard, "references": list(args.ref_stats),
+           "inputs": list(args.inputs)}
+    (out / "gen.json").write_text(json.dumps(res, indent=2, default=str), encoding="utf-8")
+    print(json.dumps({"n": n, "gfid": gfid}))
     return 0
 
 
