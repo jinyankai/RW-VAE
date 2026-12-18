@@ -12,4 +12,4 @@ pytest>=7.4
 
 # Real-asset / GPU path (third_party/LightningDiT, DINOv2 via timm, LPIPS, FID Inception, plots):
 # the "gpu" extra in pyproject.toml, i.e.  pip install -e ".[gpu]"
-#   timm einops fairscale torchdiffeq omegaconf requests lpips pytorch-fid matplotlib tensorboard
+#   timm einops fairscale torchdiffeq omegaconf requests lpips pytorch-fid torchmetrics matplotlib tensorboard

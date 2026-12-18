@@ -138,6 +138,18 @@ v3_arms:                                 # §3.1; every arm is merged over v3 / 
   T-vf: {v3: {readout: "off", vf: true}}   # v3.2: VA-VAE VF loss on z in place of the readouts
   T-vfr: {v3: {vf: true}}                  # v3.3: T-vf + the noise-level readouts (readout: split)
   T-vfb: {v3: {fusion: fixed, readout: "off", vf: true}}   # v3.3: T-vf with the gate fixed at alpha = 0.5
+  T-vfall: {v3: {readout: "off", vf: true, dino_layers: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]}}   # 12-08: T-vf with all 24 DINOv2-L blocks
+  # 12-17 ablation campaign (~/logs/abl.sh), all on the T-vf base. Never --set on these; never edit one with outputs.
+  L-e: {v3: {readout: "off"}, kl: {mode: lock, target: 101}}               # H1: T-e locked at R* = T-vf's dev rate (101.19)
+  L-vf: {v3: {readout: "off", vf: true}, kl: {mode: lock, target: 101}}    # H1: T-vf locked at the same R*
+  L2-e: {v3: {readout: "off"}, kl: {mode: lock, target: 101, lam_lr: 0.01}}              # H1 fallback A (smoke gate)
+  L2-vf: {v3: {readout: "off", vf: true}, kl: {mode: lock, target: 101, lam_lr: 0.01}}
+  L90-e: {v3: {readout: "off"}, kl: {mode: lock, target: 90}}              # H1 fallback B, chosen by hand only
+  L90-vf: {v3: {readout: "off", vf: true}, kl: {mode: lock, target: 90}}
+  T-vfw0p03: {v3: {readout: "off", vf: true}, tok_train: {w_vf: 0.03}}     # VF dose (w = 0 is T-e, 0.1 is T-vf)
+  T-vfw0p3: {v3: {readout: "off", vf: true}, tok_train: {w_vf: 0.3}}
+  T-vfa: {v3: {fusion: dino_only, readout: "off", vf: true}}               # T-vf without the RGB branch
+  T-vfd: {v3: {readout: "off", vf: true, dino_layers: [16, 17, 18, 19, 20, 21, 22, 23]}}   # last 8 blocks; VF target 23 as T-vf
   L-a: {v3: {fusion: dino_only}, kl: {mode: lock}}
   L-c: {kl: {mode: lock}}
   VA-VAE: {baseline_init: true}          # the init tokenizer itself through the same cache / DiT / eval protocol

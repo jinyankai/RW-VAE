@@ -30,6 +30,9 @@ def build_parser():
     parser = _common.make_parser("Train LightningDiT on a v3 tokenizer's posterior samples.")
     _v3.add_arm_arg(parser)
     parser.add_argument("--repa", action="store_true", help="add the REPA semantic anchor (cfg.repa)")
+    parser.add_argument("--allow-change", action="append", default=None, metavar="FIELD",
+                        help="with --resume: let this trajectory field of cfg.train (e.g. grad_clip) differ from "
+                             "the checkpoint's; repeatable")
     return parser
 
 
@@ -107,7 +110,8 @@ def main(argv: list[str] | None = None) -> int:
                                      resume=args.resume, log_fn=log_fn,
                                      meta={"arm": args.arm, "repa": bool(args.repa),
                                            "tokenizer_sha256": info["tokenizer_sha256"]},
-                                     repa=repa, repa_target_fn=target_fn)
+                                     repa=repa, repa_target_fn=target_fn,
+                                     allow_changed=tuple(args.allow_change or ()))
         if run is not None:
             run.finish("ok", arm=args.arm, repa=bool(args.repa), final_checkpoint=final, repeat=repeat)
     except BaseException as e:

@@ -31,6 +31,7 @@ gpu = [
     "requests",             # imported by LightningDiT tokenizer/autoencoder.py
     "lpips>=0.1.4",
     "pytorch-fid>=0.3",
+    "torchmetrics>=1.0",    # recon SSIM, the metric of VA-VAE's evaluate_tokenizer.py
     "matplotlib",
     "tensorboard",
 ]

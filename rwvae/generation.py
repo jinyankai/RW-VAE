@@ -34,7 +34,7 @@ import random
 import re
 import sys
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, fields
@@ -282,7 +282,8 @@ def repa_loss(projected: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
 def train_dit(model: nn.Module, transport, dataset: Dataset, cfg: DiTTrainConfig, out_dir, *, device,
               logger: logging.Logger, resume: bool = False, log_fn: Callable[[int, dict], None] | None = None,
               meta: Mapping | None = None, repa: REPAConfig | None = None,
-              repa_target_fn: Callable[[torch.Tensor], torch.Tensor] | None = None) -> Path:
+              repa_target_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+              allow_changed: Sequence[str] = ()) -> Path:
     """Train `model` in place with LightningDiT's recipe; returns out_dir/checkpoints/{max_steps:07d}.pt.
 
     Processes: one, or DDP when WORLD_SIZE > 1 (torchrun; RANK and LOCAL_RANK from the environment). The
@@ -298,7 +299,8 @@ def train_dit(model: nn.Module, transport, dataset: Dataset, cfg: DiTTrainConfig
 
     Logging (rank 0), every log_every steps and at the end: means over the steps since the last log,
     averaged over ranks, of loss_mse, loss_cos (with a cosine loss only), loss and grad_norm (before
-    clipping), plus lr, steps_per_sec, samples_per_sec and, on CUDA, max_mem_gb (peak allocated GiB) ->
+    clipping), clip_frac (with grad_clip only: the fraction of steps whose grad_norm exceeded grad_clip),
+    plus lr, steps_per_sec, samples_per_sec and, on CUDA, max_mem_gb (peak allocated GiB) ->
     logger.info and log_fn(step, metrics). The first window after a resume is partial.
 
     Checkpoints (rank 0, every ckpt_every steps and at max_steps; temp file + os.replace; only the
@@ -317,7 +319,9 @@ def train_dit(model: nn.Module, transport, dataset: Dataset, cfg: DiTTrainConfig
     ValueError if that checkpoint is past max_steps or was written with another world size, device type,
     dataset length or trajectory field (global_batch_size, lr, beta2, weight_decay, ema_decay, grad_clip,
     mixed_precision, seed), warns if meta differs, and starts from scratch if there is no checkpoint.
-    resume=False refuses an out_dir that already holds checkpoints. A non-finite gradient norm raises
+    allow_changed names trajectory fields a resume may change on purpose (e.g. ("grad_clip",) to add
+    clipping to a run that diverged): they are logged with a warning, and the checkpoints written from
+    then on record the new values. resume=False refuses an out_dir that already holds checkpoints. A non-finite gradient norm raises
     FloatingPointError (with fp16 the GradScaler skips such steps instead).
     """
     if not isinstance(cfg, DiTTrainConfig):
@@ -342,6 +346,8 @@ def train_dit(model: nn.Module, transport, dataset: Dataset, cfg: DiTTrainConfig
         raise ValueError("pass both repa and repa_target_fn, or neither")
     if repa is not None and not 1 <= repa.depth <= len(model.blocks):
         raise ValueError(f"repa.depth={repa.depth} outside the DiT's 1..{len(model.blocks)} blocks")
+    if isinstance(allow_changed, str) or not set(allow_changed) <= set(_TRAJECTORY_FIELDS):
+        raise ValueError(f"allow_changed must name trajectory fields {_TRAJECTORY_FIELDS}, got {allow_changed!r}")
 
     own_group = False
     if world > 1:
@@ -360,7 +366,7 @@ def train_dit(model: nn.Module, transport, dataset: Dataset, cfg: DiTTrainConfig
     try:
         return _train(model, transport, dataset, cfg, Path(out_dir), device=device, world=world, rank=rank,
                       logger=logger, resume=resume, log_fn=log_fn, meta=meta, repa=repa,
-                      repa_target_fn=repa_target_fn)
+                      repa_target_fn=repa_target_fn, allow_changed=tuple(allow_changed))
     finally:
         if own_group:
             dist.destroy_process_group()
@@ -368,7 +374,7 @@ def train_dit(model: nn.Module, transport, dataset: Dataset, cfg: DiTTrainConfig
 
 def _train(model, transport, dataset, cfg: DiTTrainConfig, out_dir: Path, *, device: torch.device, world: int,
            rank: int, logger, resume: bool, log_fn, meta: dict, repa: REPAConfig | None = None,
-           repa_target_fn=None) -> Path:
+           repa_target_fn=None, allow_changed: tuple[str, ...] = ()) -> Path:
     """Body of train_dit (the process group, if any, is set up)."""
     distributed = world > 1
     info, warn = (logger.info, logger.warning) if rank == 0 else (_silent, _silent)
@@ -426,8 +432,11 @@ def _train(model, transport, dataset, cfg: DiTTrainConfig, out_dir: Path, *, dev
         ckpt = torch.load(path, map_location="cpu", weights_only=True)
         changed = {k: (ckpt["invariants"].get(k), v) for k, v in invariants.items()
                    if ckpt["invariants"].get(k) != v}
+        allowed = {k: changed.pop(k) for k in allow_changed if k in changed}
         if changed:
             raise ValueError(f"cannot resume {path}: changed since the checkpoint (checkpoint, now): {changed}")
+        if allowed:
+            warn("resuming %s with trajectory fields changed on purpose (checkpoint, now): %s", path, allowed)
         if ckpt["step"] > cfg.max_steps:
             raise ValueError(f"cannot resume {path}: its step {ckpt['step']} exceeds max_steps={cfg.max_steps}")
         model.load_state_dict(ckpt["model"])
@@ -459,13 +468,14 @@ def _train(model, transport, dataset, cfg: DiTTrainConfig, out_dir: Path, *, dev
     if rng_state is not None:
         _set_rng_state(rng_state, device)           # last: nothing below draws from them before the next step
 
-    sums = torch.zeros(5, dtype=torch.float64, device=device)   # window sums: mse, cos, loss, grad norm, repa
+    forensics = _Forensics(out_dir, rank, transport, info)
+    sums = torch.zeros(6, dtype=torch.float64, device=device)   # window sums: mse, cos, loss, grad norm, repa, clipped
     n_window, t_window, has_cos = 0, time.perf_counter(), False
     while step < cfg.max_steps:
         sampler.set_epoch(epoch)
         if hasattr(dataset, "set_epoch"):
             dataset.set_epoch(epoch)
-        order = list(sampler)[batches_done * batch:]            # resume: skip the batches already consumed
+        order, b0 = list(sampler)[batches_done * batch:], batches_done   # resume: skip the batches already consumed
         loader = DataLoader(dataset, batch_size=batch, sampler=order, num_workers=cfg.num_workers,
                             pin_memory=device.type == "cuda", drop_last=True, persistent_workers=False,
                             generator=torch.Generator().manual_seed(noise_seed(cfg.seed, epoch, rank)))
@@ -478,6 +488,8 @@ def _train(model, transport, dataset, cfg: DiTTrainConfig, out_dir: Path, *, dev
                     raise ValueError("REPA needs dataset items (x, y, index, image)")
                 with torch.no_grad():
                     target = repa_target_fn(images.to(device, non_blocking=True))
+            i0 = (batches_done - b0) * batch
+            forensics.begin(step + 1, epoch, order[i0:i0 + batch], y, device)
             terms = transport.training_losses(forward, x, dict(y=y))
             mse = terms["loss"].mean()
             has_cos = "cos_loss" in terms
@@ -494,17 +506,21 @@ def _train(model, transport, dataset, cfg: DiTTrainConfig, out_dir: Path, *, dev
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             grad_norm = torch.nn.utils.get_total_norm([p.grad for p in params if p.grad is not None])
+            forensics.end(terms["loss"].detach(), grad_norm, model, opt)
             if not scaler.is_enabled() and not bool(torch.isfinite(grad_norm)):
                 raise FloatingPointError(f"non-finite gradient norm {float(grad_norm)} at step {step + 1} "
                                          f"(loss {float(loss.detach())})")
+            clipped = torch.zeros_like(grad_norm)
             if cfg.grad_clip is not None:
                 torch.nn.utils.clip_grads_with_norm_(params, cfg.grad_clip, grad_norm)
+                clipped = (grad_norm > cfg.grad_clip).to(grad_norm.dtype)
             scaler.step(opt)
             scaler.update()
             update_ema(ema, model, min(cfg.ema_decay, (1 + step) / (10 + step)) if cfg.ema_warmup else cfg.ema_decay)
             step += 1
             batches_done += 1
-            sums += torch.stack([mse.detach(), cos.detach(), loss.detach(), grad_norm, loss_repa.detach()]).double()
+            sums += torch.stack([mse.detach(), cos.detach(), loss.detach(), grad_norm, loss_repa.detach(),
+                                 clipped]).double()
             n_window += 1
 
             if step % cfg.log_every == 0 or step == cfg.max_steps:
@@ -512,13 +528,15 @@ def _train(model, transport, dataset, cfg: DiTTrainConfig, out_dir: Path, *, dev
                 if distributed:
                     dist.all_reduce(means)
                     means /= world
-                loss_mse, loss_cos, loss_total, grad_norm_mean, loss_rp = means.tolist()
+                loss_mse, loss_cos, loss_total, grad_norm_mean, loss_rp, clip_frac = means.tolist()
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
                 elapsed = time.perf_counter() - t_window
                 metrics = {"loss_mse": loss_mse, **({"loss_cos": loss_cos} if has_cos else {}),
                            **({"loss_repa": loss_rp} if repa is not None else {}), "loss": loss_total,
-                           "grad_norm": grad_norm_mean, "lr": opt.param_groups[0]["lr"],
+                           "grad_norm": grad_norm_mean,
+                           **({"clip_frac": clip_frac} if cfg.grad_clip is not None else {}),
+                           "lr": opt.param_groups[0]["lr"],
                            "steps_per_sec": n_window / elapsed,
                            "samples_per_sec": n_window * cfg.global_batch_size / elapsed}
                 if device.type == "cuda":
@@ -572,6 +590,69 @@ def _rng_state(device: torch.device) -> dict:
     return {"python": random.getstate(), "numpy": [kind, key.tolist(), int(pos), int(has_gauss), float(cached)],
             "torch": torch.get_rng_state(),
             "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None}
+
+
+_FORENSICS_KEEP, _FORENSICS_AFTER, _FORENSICS_THRESHOLD, _FORENSICS_MIN_STEP = 1000, 300, 1.0, 20000
+
+
+class _Forensics:
+    """Per-step records to trace a gradient spike back to its samples (added 12-16, after a DiT-XL diverged).
+
+    Every step, each rank keeps a record in a ring of the last _FORENSICS_KEEP steps: step, epoch, `indices` (the
+    sampler rows of this rank's batch: dataset rows, or for scripts/v3_train_dit.py's Repeated wrapper row i = inner
+    row i % n of inner epoch epoch * k + i // n), `labels`, per-sample `loss` (velocity MSE), the global pre-clip
+    `grad_norm`, `rng` (the states the step draws from: t from the torch CPU RNG, or NumPy with lognorm; the noise
+    and the label dropout from CUDA) and `u`, the uniform draws that become t = t0 + u (t1 - t0) (on CUDA without
+    lognorm, where t is the step's first CPU draw; else None).
+    The first step >= _FORENSICS_MIN_STEP whose grad norm is >= _FORENSICS_THRESHOLD or not finite fires, once per
+    process: each rank writes its ring to forensics/step<S>_rank<r>.pt, rank 0 writes forensics/step<S>_state.pt
+    (model, optimizer, per-parameter grad and weight norms before clipping and the update: the state that produced
+    the spike, with the batch replayable from the record), and each rank keeps the next _FORENSICS_AFTER steps in
+    forensics/step<S>_rank<r>_after.pt (rewritten every 20 steps). Recording draws no random numbers."""
+
+    def __init__(self, out_dir: Path, rank: int, transport, info):
+        self.dir, self.rank, self.info = out_dir / "forensics", rank, info
+        self.lognorm = bool(getattr(transport, "use_lognorm", True))
+        self.ring, self.after, self.fired = deque(maxlen=_FORENSICS_KEEP), [], None
+
+    def begin(self, step: int, epoch: int, indices, labels, device) -> None:
+        u = None
+        if not self.lognorm and device.type == "cuda":   # transport.sample's th.rand(B), from a copy of the CPU RNG
+            g = torch.Generator()
+            g.set_state(torch.get_rng_state())
+            u = torch.rand((len(indices),), generator=g)
+        self.rec = {"step": step, "epoch": epoch, "indices": torch.as_tensor(indices), "labels": labels,
+                    "rng": _rng_state(device), "u": u}
+
+    def end(self, loss, grad_norm, model, opt) -> None:
+        gn = float(grad_norm)
+        self.rec.update(loss=loss, grad_norm=gn)
+        if self.fired is not None:
+            self.after.append(self.rec)
+            if len(self.after) % 20 == 0 or len(self.after) == _FORENSICS_AFTER:
+                self._save(self.after, f"step{self.fired:07d}_rank{self.rank}_after.pt")
+            if len(self.after) == _FORENSICS_AFTER:
+                self.fired = -1                     # done: record nothing more
+            return
+        self.ring.append(self.rec)
+        if self.fired is None and self.rec["step"] >= _FORENSICS_MIN_STEP and not gn < _FORENSICS_THRESHOLD:
+            s = self.fired = self.rec["step"]
+            self.dir.mkdir(parents=True, exist_ok=True)
+            self._save(list(self.ring), f"step{s:07d}_rank{self.rank}.pt")
+            if self.rank == 0:
+                named = list(model.named_parameters())
+                self._save({"step": s, "model": model.state_dict(), "opt": opt.state_dict(),
+                            "grad_norms": {k: float(p.grad.norm()) for k, p in named if p.grad is not None},
+                            "param_norms": {k: float(p.detach().norm()) for k, p in named}},
+                           f"step{s:07d}_state.pt")
+            self.info("forensics: grad norm %.4g at step %d: wrote %s", gn, s, self.dir)
+
+    def _save(self, obj, name: str) -> None:
+        if isinstance(obj, list):                   # records: GPU tensors to CPU
+            obj = [{k: v.cpu() if torch.is_tensor(v) else v for k, v in r.items()} for r in obj]
+        tmp = self.dir / (name + ".tmp")
+        torch.save(obj, tmp)
+        os.replace(tmp, self.dir / name)
 
 
 def _set_rng_state(state: dict, device: torch.device) -> None:

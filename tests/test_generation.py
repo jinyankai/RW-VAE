@@ -353,6 +353,41 @@ def test_train_dit_refuses_inconsistent_runs(dit_deps, tmp_path, monkeypatch):
         train_dit(tiny_model(), transport, ToyLatents(), make_cfg(), tmp_path / "w", **run)
 
 
+def test_train_dit_resume_changes_only_the_allowed_trajectory_fields_and_counts_clipped_steps(dit_deps, tmp_path,
+                                                                                              caplog):
+    transport, run, ckpts = build_transport(TCFG), dict(device="cpu", logger=LOG), tmp_path / "checkpoints"
+    train_dit(tiny_model(), transport, ToyLatents(), make_cfg(max_steps=2), tmp_path, **run)
+    with pytest.raises(ValueError, match="'grad_clip': \\(None, 1e-06\\)"):          # not allowed: refused
+        train_dit(tiny_model(), transport, ToyLatents(), make_cfg(max_steps=4, grad_clip=1e-6), tmp_path,
+                  resume=True, **run)
+    with pytest.raises(ValueError, match="'lr'"):                                     # only the named field
+        train_dit(tiny_model(), transport, ToyLatents(), make_cfg(max_steps=4, grad_clip=1e-6, lr=1e-3), tmp_path,
+                  resume=True, allow_changed=("grad_clip",), **run)
+    for bad in (("world_size",), "grad_clip"):                                        # trajectory field names only
+        with pytest.raises(ValueError, match="allow_changed"):
+            train_dit(tiny_model(), transport, ToyLatents(), make_cfg(max_steps=4), tmp_path, resume=True,
+                      allow_changed=bad, **run)
+    logged = []
+    with caplog.at_level(logging.INFO, logger=LOG.name):
+        train_dit(tiny_model(), transport, ToyLatents(), make_cfg(max_steps=4, grad_clip=1e-6), tmp_path,
+                  resume=True, allow_changed=("grad_clip",), log_fn=lambda step, m: logged.append((step, m)), **run)
+    assert any(r.levelno == logging.WARNING and "'grad_clip': (None, 1e-06)" in r.getMessage()
+               for r in caplog.records)
+    assert [(s, m["clip_frac"]) for s, m in logged] == [(4, 1.0)]                     # every step is clipped
+    assert load(ckpts / "0000004.pt")["invariants"]["grad_clip"] == 1e-6              # the new value is recorded
+    logged.clear()                                                                    # ...so it resumes as is
+    train_dit(tiny_model(), transport, ToyLatents(), make_cfg(max_steps=6, grad_clip=1e-6), tmp_path, resume=True,
+              log_fn=lambda step, m: logged.append((step, m)), **run)
+    assert [s for s, _ in logged] == [6]
+    with pytest.raises(ValueError, match="'grad_clip': \\(1e-06, 1000000.0\\)"):
+        train_dit(tiny_model(), transport, ToyLatents(), make_cfg(max_steps=8, grad_clip=1e6), tmp_path,
+                  resume=True, **run)
+    logged.clear()
+    train_dit(tiny_model(), transport, ToyLatents(), make_cfg(max_steps=8, grad_clip=1e6), tmp_path, resume=True,
+              allow_changed=("grad_clip",), log_fn=lambda step, m: logged.append((step, m)), **run)
+    assert [(s, m["clip_frac"]) for s, m in logged] == [(8, 0.0)]                     # never clipped
+
+
 class _Diverging(nn.Module):
     """Returns NaN velocities: the run must stop instead of training on NaN gradients."""
 
@@ -368,6 +403,57 @@ def test_train_dit_stops_on_a_non_finite_gradient(dit_deps, tmp_path):
     with pytest.raises(FloatingPointError, match="step 1"):
         train_dit(_Diverging(), build_transport(TCFG), ToyLatents(), make_cfg(), tmp_path, device="cpu", logger=LOG)
     assert not (tmp_path / "checkpoints" / "0000002.pt").exists()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="needs CUDA"))])
+def test_train_dit_forensics_record_a_replayable_spike_without_changing_the_run(dit_deps, tmp_path, monkeypatch,
+                                                                                 device):
+    from torch.utils.data import DistributedSampler
+
+    from rwvae import generation
+    tcfg = {**TCFG, "use_lognorm": False}                       # uniform t: on CUDA the records carry u
+    cfg = make_cfg(max_steps=8, ckpt_every=8, mixed_precision="no")   # 6 steps per epoch: 7 and 8 are epoch 1
+    run = dict(device=device, logger=LOG)
+    base = train_dit(tiny_model(), build_transport(tcfg), ToyLatents(), cfg, tmp_path / "plain", **run)
+    assert not (tmp_path / "plain" / "forensics").exists()     # by default only from step 20000 on
+    for k, v in dict(_FORENSICS_KEEP=4, _FORENSICS_AFTER=2, _FORENSICS_THRESHOLD=0.0, _FORENSICS_MIN_STEP=5).items():
+        monkeypatch.setattr(generation, k, v)
+    model = tiny_model()
+    final = train_dit(model, build_transport(tcfg), ToyLatents(), cfg, tmp_path / "f", **run)
+    assert_same(load(final)["model"], load(base)["model"])     # recording draws no random numbers
+    fdir = tmp_path / "f" / "forensics"
+    names = ["step0000005_rank0.pt", "step0000005_rank0_after.pt", "step0000005_state.pt"]
+    assert sorted(p.name for p in fdir.iterdir()) == names
+    ring, after, state = (load(fdir / n) for n in names)
+    assert [r["step"] for r in ring] == [2, 3, 4, 5] and [r["step"] for r in after] == [6, 7]
+
+    data, transport = ToyLatents(), build_transport(tcfg)
+    sampler = DistributedSampler(data, num_replicas=1, rank=0, shuffle=True, seed=cfg.seed, drop_last=True)
+    for r in ring + after:                                      # the rows the sampler served at that step
+        sampler.set_epoch((r["step"] - 1) // 6)
+        b = (r["step"] - 1) % 6
+        assert r["epoch"] == (r["step"] - 1) // 6
+        assert r["indices"].tolist() == list(sampler)[b * 8:(b + 1) * 8]
+        assert r["labels"].tolist() == data.y[r["indices"]].tolist()
+        assert r["loss"].shape == (8,) and math.isfinite(r["grad_norm"]) and (r["u"] is None) == (device == "cpu")
+
+    # replay the spike step from the state and the record: same per-sample loss
+    names = {k for k, _ in model.named_parameters()}
+    assert state["step"] == 5 and set(state["param_norms"]) == names and 0 < len(state["grad_norms"]) <= len(names)
+    replay = tiny_model()
+    replay.load_state_dict(state["model"])
+    replay.to(device).train()
+    rec = ring[-1]
+    generation._set_rng_state(rec["rng"], torch.device(device))
+    x, y = data.x[rec["indices"]].to(device), rec["labels"].to(device)
+    if device == "cuda":                                        # u is the step's t
+        t0, t1 = transport.check_interval(transport.train_eps, transport.sample_eps)
+        assert torch.equal(transport.sample(x)[0].cpu(), rec["u"] * (t1 - t0) + t0)
+        generation._set_rng_state(rec["rng"], torch.device(device))
+    with torch.no_grad():
+        loss = transport.training_losses(lambda a, t, **kw: replay(a, t, **kw).float(), x, dict(y=y))["loss"]
+    assert torch.allclose(loss.cpu(), rec["loss"], rtol=1e-5, atol=0)
 
 
 # --------------------------------------------------------------------------- DDP (2 CPU processes, gloo)

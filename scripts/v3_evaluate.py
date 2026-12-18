@@ -1,7 +1,8 @@
 """v3 -- evaluate a v3 arm: reconstruction (recon) and class-conditional generation (generate).
 
 recon     v3_eval.max_images evenly spaced rows of v3_eval.split: encode (posterior mean), decode; PSNR, LPIPS,
-          rFID (reconstructions vs the same originals) and the measured rate R_hat (nats/token) -> recon.json.
+          SSIM (torchmetrics, data range [-1, 1], as VA-VAE's evaluate_tokenizer.py), rFID (reconstructions vs
+          the same originals) and the measured rate R_hat (nats/token) -> recon.json.
 generate  EMA weights of a v3 DiT run; class-balanced labels and per-index initial noise as in 07 (sample.*);
           latents are de-normalised with the run's stats and decoded by the arm's tokenizer. gFID against the
           reference statistics of `07_evaluate.py ref-stats` (fid.reference_stats, or <run>/fid_ref/<split>.npz).
@@ -16,8 +17,11 @@ cfg-sweep gFID at each --scales value against the train_dev reference (tuning se
           reproducing official numbers only.
           generate --shard I/K samples only rows [I*N/K, (I+1)*N/K) of the N-sample protocol (same labels and x0
           per index), so FID-50K runs on K GPUs; each shard's gen.json is then an FID-(N/K) on its own noise.
+          generate --save-samples also writes samples.npz (arr_0: uint8 [n, H, W, 3]), the input of the ADM
+          evaluator (guided-diffusion evaluations/evaluator.py: IS, FID, sFID, precision, recall).
 merge     exact pooled statistics of the shards of one setting (all K present) -> gen.json with gFID against
-          every --ref-stats, + gen_fid_stats.npz. Takes no config.
+          every --ref-stats, + gen_fid_stats.npz; if the shards saved samples.npz (all of them or none), their
+          rows in shard order -> samples.npz. Takes no config.
 
 Examples
   python scripts/v3_evaluate.py recon <configs...> --arm T-c
@@ -76,6 +80,8 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--cfg-scale", type=float, default=1.0)
     gen.add_argument("--uncond", action="store_true", help="sample every image with the null class (T3 diagnostic)")
     gen.add_argument("--shard", default=None, metavar="I/K", help="sample only shard I of K of the N rows")
+    gen.add_argument("--save-samples", action="store_true",
+                     help="also write samples.npz (arr_0: uint8 [n, H, W, 3]) for the ADM evaluator")
     sub.choices["cfg-sweep"].add_argument("--scales", type=float, nargs="+", default=[1.25, 1.5, 2.0, 3.0],
                                           help="CFG scales to evaluate against the train_dev reference")
     mrg = sub.add_parser("merge")
@@ -156,8 +162,9 @@ def cmd_recon(args, cfg: dict) -> int:
         inception = integration.load_inception(device)
         fid_rec = evaluation.FIDStatistics(inception, device, batch_size=int(cfg["fid"]["inception_batch"]))
         fid_ref = evaluation.FIDStatistics(inception, device, batch_size=int(cfg["fid"]["inception_batch"]))
+        from torchmetrics.functional.image import structural_similarity_index_measure as ssim_of
         lp = evaluation.LPIPSMeter(integration.load_lpips(device))
-        psnr, kl_sum, n_tok, grid = [], 0.0, 0, []
+        psnr, ssim, kl_sum, n_tok, grid = [], [], 0.0, 0, []
         amp = device.type == "cuda"
         with torch.no_grad():
             for x, _, _ in DataLoader(ds, batch_size=int(e["batch_size"]), num_workers=int(e["num_workers"])):
@@ -173,6 +180,7 @@ def cmd_recon(args, cfg: dict) -> int:
                 n_tok += x.shape[0] * enc["mu"].shape[2] * enc["mu"].shape[3]
                 u8_rec, u8_ref = evaluation.to_uint8(x_rec), evaluation.to_uint8(x)
                 psnr.append(evaluation.psnr_per_image(u8_ref, u8_rec).cpu())
+                ssim.append(ssim_of(x_rec, x, data_range=(-1.0, 1.0), reduction="none").cpu())
                 lp.update(x_rec, x)
                 fid_rec.update(u8_rec)
                 fid_ref.update(u8_ref)
@@ -186,11 +194,13 @@ def cmd_recon(args, cfg: dict) -> int:
             _save_grid(torch.cat(grid), out_dir / "recon_pairs.png", cols=8)
         res = {"arm": name, "split": e["split"], "n": N, "tokenizer": tok_path, "latent": "posterior mean",
                "psnr": float(torch.cat(psnr).double().mean()), "lpips": lp.mean(),
+               "ssim": float(torch.cat(ssim).double().mean()),
                "rfid": evaluation.frechet_distance(mu1, s1, mu2, s2), "rate_nats_per_token": kl_sum / n_tok,
                "tf32": tf32}
         run.save_json("recon.json", res)
-        run.logger.info("recon %s: %s", name, {k: res[k] for k in ("psnr", "lpips", "rfid", "rate_nats_per_token")})
-        run.finish("ok", **{k: res[k] for k in ("psnr", "lpips", "rfid", "rate_nats_per_token", "n")})
+        keys = ("psnr", "lpips", "ssim", "rfid", "rate_nats_per_token")
+        run.logger.info("recon %s: %s", name, {k: res[k] for k in keys})
+        run.finish("ok", **{k: res[k] for k in (*keys, "n")})
     except BaseException as err:
         run.finish("failed", error=repr(err))
         raise
@@ -231,8 +241,9 @@ class _Generator:
         self.inception = integration.load_inception(device)
 
     def run(self, N: int, scale: float, interval_start: float, uncond: bool, log=None, channels: int | None = None,
-            rows: range | None = None):
-        """rows: the sample indices to draw (default all N); labels and x0 are those of the N-sample protocol."""
+            rows: range | None = None, on_batch=None):
+        """rows: the sample indices to draw (default all N); labels and x0 are those of the N-sample protocol.
+        on_batch(u8) receives every decoded uint8 batch [b, 3, H, W], in row order."""
         s = self.cfg["sample"]
         if (scale != 1.0 or uncond) and not self.has_null:
             raise ValueError(f"{self.dit_run} was trained with dit.class_dropout_prob = 0: it has no null class, so "
@@ -256,6 +267,8 @@ class _Generator:
                 u8 = evaluation.to_uint8(self.tok.decode(
                     generation.denormalize(z, norm["mean"], norm["std"]).to(self.device)))
             fid.update(u8)
+            if on_batch is not None:
+                on_batch(u8)
             if len(keep) * batch < 64:
                 keep.append(u8.cpu())
             if log is not None:
@@ -326,9 +339,14 @@ def cmd_generate(args, cfg: dict) -> int:
         device = runtime.select_device(args.device)
         _common.set_tf32(False)
         gen = _Generator(cfg, args, device)
+        kept = []
         mu, sigma, n, grid, seconds = gen.run(N, args.cfg_scale, start, args.uncond,
                                               log=lambda **kw: run.log_metrics(None, **kw),
-                                              channels=args.cfg_channels, rows=rows)
+                                              channels=args.cfg_channels, rows=rows,
+                                              on_batch=(lambda u8: kept.append(u8.cpu())) if args.save_samples
+                                              else None)
+        if args.save_samples:                # the ADM evaluator's format: uint8 [n, H, W, 3] under arr_0
+            np.savez(out_dir / "samples.npz", arr_0=torch.cat(kept).permute(0, 2, 3, 1).numpy())
         evaluation.save_fid_stats(out_dir / "gen_fid_stats.npz", mu, sigma, n,
                                   {"kind": "generated", "arm": args.arm, "dit_run": str(dit_run), "step": step,
                                    "cfg_scale": args.cfg_scale, "cfg_interval_start": start, "uncond": args.uncond,
@@ -405,6 +423,10 @@ def cmd_merge(args) -> int:
     mu, sigma, n = evaluation.merge_fid_stats(parts)
     if n != metas[0]["num_samples"]:
         raise ValueError(f"merged n = {n} but the protocol has num_samples = {metas[0]['num_samples']}")
+    samples = [Path(p) / "samples.npz" for p in args.inputs]
+    have = [s.is_file() for s in samples]
+    if any(have) and not all(have):
+        raise ValueError(f"samples.npz missing in {[str(s.parent) for s, h in zip(samples, have) if not h]}")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     setting = json.loads(settings.pop())
@@ -416,6 +438,12 @@ def cmd_merge(args) -> int:
                                     for r in args.ref_stats} for s, (m, sg, _) in zip(shards, parts)}
     res = {**setting, "n": n, "gfid": gfid, "gfid_per_shard": per_shard, "references": list(args.ref_stats),
            "inputs": list(args.inputs)}
+    if all(have):                            # rows in shard order, as in the one-process run
+        arr = np.concatenate([np.load(samples[i])["arr_0"] for i in sorted(range(len(shards)), key=lambda i: shards[i][0])])
+        if len(arr) != n:
+            raise ValueError(f"{len(arr)} saved samples but n = {n}")
+        np.savez(out / "samples.npz", arr_0=arr)
+        res["samples"] = str(out / "samples.npz")
     (out / "gen.json").write_text(json.dumps(res, indent=2, default=str), encoding="utf-8")
     print(json.dumps({"n": n, "gfid": gfid}))
     return 0

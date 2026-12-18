@@ -167,7 +167,7 @@ def test_v3_pipeline_end_to_end(world):
     run("07_evaluate", "--split", "val", sub="ref-stats")
     run("v3_evaluate", "--arm", "T-c", sub="recon")
     rec = json.loads((exp / "recon" / "T-c" / "recon.json").read_text())
-    assert {"psnr", "lpips", "rfid", "rate_nats_per_token"} <= set(rec)
+    assert {"psnr", "lpips", "ssim", "rfid", "rate_nats_per_token"} <= set(rec) and 0 < rec["ssim"] <= 1
     assert (exp / "recon" / "T-c" / "recon_pairs.png").is_file()
     run("v3_evaluate", "--arm", "T-c", "--baseline", sub="recon")
     base = json.loads((exp / "recon" / "init_baseline" / "recon.json").read_text())
@@ -228,9 +228,10 @@ def test_v3_pipeline_end_to_end(world):
         "cfg_channels"] == 3
 
     # FID-N in shards: the merged statistics equal those of the one-process run
-    run("v3_evaluate", "--arm", "VA-VAE", "--dit-run", str(off), sub="generate")
-    for i in range(2):
-        run("v3_evaluate", "--arm", "VA-VAE", "--dit-run", str(off), "--shard", f"{i}/2", sub="generate")
+    run("v3_evaluate", "--arm", "VA-VAE", "--dit-run", str(off), "--save-samples", sub="generate")
+    for i in (1, 0):                                   # shard order, not run order, sets the merged row order
+        run("v3_evaluate", "--arm", "VA-VAE", "--dit-run", str(off), "--shard", f"{i}/2", "--save-samples",
+            sub="generate")
     g = exp / "gen" / "official"
     shards = [str(g / f"step80000_n6_nocfg_shard{i}of2") for i in range(2)]
     val_ref = str(exp / "fid_ref" / "val.npz")
@@ -242,6 +243,13 @@ def test_v3_pipeline_end_to_end(world):
     mu_1, s_1, n_1, _ = evaluation.load_fid_stats(g / "step80000_n6_nocfg" / "gen_fid_stats.npz")
     assert n_m == n_1 == 6 and np.allclose(mu_m, mu_1, atol=1e-5) and np.allclose(s_m, s_1, atol=1e-5)
     assert set(json.loads((g / "merged" / "gen.json").read_text())["gfid_per_shard"]) == {"0/2", "1/2"}
+    one = np.load(g / "step80000_n6_nocfg" / "samples.npz")["arr_0"]
+    merged = np.load(g / "merged" / "samples.npz")["arr_0"]
+    assert one.dtype == merged.dtype == np.uint8 and one.shape == merged.shape and one.shape[0] == 6 and one.shape[-1] == 3
+    assert np.abs(one.astype(int) - merged.astype(int)).max() <= 1      # same rows; batch composition may round
+    (Path(shards[1]) / "samples.npz").unlink()
+    with pytest.raises(ValueError, match="samples.npz missing"):
+        S["v3_evaluate"].main(["merge", *shards, "--ref-stats", val_ref, "--out", str(g / "bad2")])
 
     run("v3_analysis", "--arm", "T-c")
     maps = json.loads((exp / "analysis" / "T-c" / "maps.json").read_text())
@@ -305,3 +313,6 @@ def test_vf_arm_presets():
     v = {arm: _v3.apply_arm(cfg, arm)["v3"] for arm in ("T-vfr", "T-vfb")}
     assert (v["T-vfr"]["readout"], v["T-vfr"]["fusion"], v["T-vfr"]["vf"]) == ("split", "adaptive", True)
     assert (v["T-vfb"]["readout"], v["T-vfb"]["fusion"], v["T-vfb"]["vf"]) == ("off", "fixed", True)
+    t, a = (_v3.apply_arm(cfg, arm)["v3"] for arm in ("T-vf", "T-vfall"))   # T-vfall differs from T-vf only in the layers
+    assert a.pop("dino_layers") == list(range(24)) and t.pop("dino_layers") == [2, 5, 8, 11, 14, 17, 20, 23]
+    assert a == t

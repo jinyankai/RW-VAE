@@ -1,0 +1,13 @@
+# Run the Imagenette engineering test on the Linux A800 node.
+# Layer AFTER local_imagenette.yaml to replace its Windows paths with the node's paths.
+env:
+  HF_HOME: /home/jinyankai/assets/hf_cache
+  HF_ENDPOINT: https://hf-mirror.com
+  TORCH_HOME: /home/jinyankai/assets/torch_cache
+dataset:
+  train_root: /home/jinyankai/data/imagenette2-320/train
+  val_root: /home/jinyankai/data/imagenette2-320/val
+tokenizer:
+  ckpt: /home/jinyankai/assets/checkpoints/ldm-imagenet256-f16d32-50ep.ckpt
+cache:
+  dir: /home/jinyankai/cache/local_imagenette_ldm_f16d32
